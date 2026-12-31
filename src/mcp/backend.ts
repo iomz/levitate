@@ -150,7 +150,6 @@ export class StdioMcpBackend {
   private transition?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private active = 0;
-  private failed = false;
 
   // Serialize process transitions, not calls. Never replay an interrupted write.
   async acquire(): Promise<StdioMcpBackend> {
@@ -181,13 +180,23 @@ export class StdioMcpBackend {
       await worker.start();
       if (this.closing) throw new Error("gateway stopping");
       this.worker = worker;
-      this.failed = false;
     } catch (error) {
-      this.failed = true;
       await worker.close().catch(() => {});
       throw error;
     } finally {
       this.starting = undefined;
+    }
+  }
+
+  // An HTTP disconnect ends the request lease, not an in-flight stdio call.
+  async forward<T>(worker: StdioMcpBackend, call: () => Promise<T>): Promise<T> {
+    if (this.closing || worker !== this.worker) throw new Error("worker unavailable");
+    clearTimeout(this.timer);
+    this.active++;
+    try {
+      return await call();
+    } finally {
+      this.release();
     }
   }
 
@@ -203,7 +212,9 @@ export class StdioMcpBackend {
   }
 
   available(): boolean {
-    return !this.failed && (!this.worker || this.worker.isReady());
+    // A stopped or crashed lazy worker can restart on admission. Probes
+    // must not gate the very traffic that can recover it.
+    return !this.closing;
   }
 
   async close(): Promise<void> {

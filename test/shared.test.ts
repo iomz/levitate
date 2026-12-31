@@ -77,3 +77,36 @@ args = ["test/fixtures/fake-stdio-server.mjs"]
     rmSync(dir, { recursive: true });
   }
 }, 15000);
+
+it("keeps a forwarded call alive after the HTTP lease ends", async () => {
+  const { StdioMcpBackend } = await import("../src/mcp/backend.js");
+  const { getBackendConfigs, parseConfigText } = await import("../src/config.js");
+  const { createLogger } = await import("../src/logging.js");
+  const [config] = getBackendConfigs(parseConfigText(`
+[server]
+name = "test"
+[auth]
+mode = "bearer"
+token = "test"
+[backends.one]
+mcp_path = "/one"
+idle_timeout_seconds = 1
+[backends.one.stdio]
+command = "node"
+args = ["test/fixtures/fake-stdio-server.mjs"]
+`));
+  const pool = new StdioMcpBackend(config, createLogger("error"));
+  try {
+    const worker = await pool.acquire();
+    let finish!: () => void;
+    const pending = pool.forward(worker, () => new Promise<void>(resolve => { finish = resolve; }));
+    pool.release();
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    expect(worker.isReady()).toBe(true);
+    finish();
+    await pending;
+    await vi.waitFor(() => expect(worker.isReady()).toBe(false), { timeout: 3000 });
+  } finally {
+    await pool.close();
+  }
+});

@@ -14,7 +14,7 @@ export interface ProxyOptions {
   serverName: string;
   serverIconUrl?: string;
   instructions?: string;
-  backend: StdioMcpBackend;
+  backend: Pick<StdioMcpBackend, "listTools" | "callTool">;
   policy: ToolPolicy;
   /**
    * Present only when this backend opted into propagation and a principal

@@ -139,6 +139,7 @@ export function createApp(context: AppContext): Hono<AppEnv> {
   for (const runtime of backends) app.all(runtime.config.mcp_path, async (c) => {
     if (c.req.method === "OPTIONS") return c.body(null, 204);
 
+    const signal = c.req.raw.signal;
     let auth: AuthResult;
     try {
       auth = await context.authenticator.authenticate(c.req.raw);
@@ -188,7 +189,6 @@ export function createApp(context: AppContext): Hono<AppEnv> {
       }
     }
     // A cancelled JSON batch may never produce an SDK response.
-    const signal = c.req.raw.signal;
     let leased = backend !== runtime.backend;
     const release = () => {
       if (!leased) return;
@@ -204,7 +204,13 @@ export function createApp(context: AppContext): Hono<AppEnv> {
         instructions: lazy
           ? resolveInstructions(runtime.config, runtime.instructions, backend, context.logger)
           : runtime.instructions,
-        backend,
+        backend: leased ? {
+          listTools: () => runtime.backend.forward(backend, () => backend.listTools()),
+          callTool: (params, principal) => {
+            signal.throwIfAborted();
+            return runtime.backend.forward(backend, () => backend.callTool(params, principal));
+          },
+        } : backend,
         policy: runtime.config.tools,
         principal: resolvePrincipal(runtime.config, auth, context.logger, c.get("requestId")),
         logger: context.logger,
