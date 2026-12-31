@@ -52,7 +52,7 @@ export async function startBackends<B extends StartableBackend>(
     const loaded = configured[index];
     // loadInstructions already names the backend in its message.
     let startupError = loaded.error;
-    if (!startupError) {
+    if (!startupError && !config.idle_timeout_seconds) {
       try {
         await backend.start();
       } catch (error) {
@@ -71,7 +71,7 @@ export async function startBackends<B extends StartableBackend>(
     runtimes.push({
       config,
       backend,
-      instructions: resolveInstructions(config, loaded.value, backend, logger),
+      instructions: config.idle_timeout_seconds ? loaded.value : resolveInstructions(config, loaded.value, backend, logger),
     });
   }
 

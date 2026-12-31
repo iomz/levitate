@@ -424,3 +424,30 @@ pnpm test
 pnpm typecheck
 pnpm build
 ```
+
+### Shared workers and optional local access
+
+Set `idle_timeout_seconds = 300` directly under a named backend such as `[backends.brain]` to start it on the first authenticated MCP POST and stop it five minutes after the last active request finishes.
+Omit the setting for eager startup.
+Discovery also wakes the worker; repeated polling can keep it running.
+Health and readiness probes do not start it.
+An idle worker counts as ready before its first handshake, so verify a deployment with a real tool listing.
+After a crash the next POST starts a fresh worker; interrupted calls are never replayed.
+
+To share selected named backends with a local client, add a separate listener:
+
+```toml
+[local]
+port = 8788
+token_env = "LEVITATE_LOCAL_TOKEN"
+backends = ["brain"]
+```
+
+Supply a distinct random bearer token via the named environment variable.
+The listener defaults to 127.0.0.1, serves the same MCP paths and tool policies, and cannot select backends requiring principal propagation.
+Request logs distinguish local and public traffic; the child sees a single gateway client.
+
+In Docker, container loopback is not host loopback.
+Only on an isolated container network, set `host = "0.0.0.0"` under `[local]` and publish `127.0.0.1:8788:8788`.
+Other containers on that network can still reach the listener.
+Never route the private port through a public tunnel.

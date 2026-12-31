@@ -257,6 +257,7 @@ const ToolsSchema = z.object({
 }).default({ deny: [] });
 
 const NamedBackendSchema = z.object({
+  idle_timeout_seconds: z.number().int().positive().max(2147483).optional(),
   name: z.string().min(1).optional(),
   mcp_path: McpPathSchema,
   stdio: StdioSchema,
@@ -267,6 +268,12 @@ const NamedBackendSchema = z.object({
 });
 
 const ConfigSchema = z.object({
+  local: z.object({
+    host: z.enum(["127.0.0.1", "0.0.0.0"]).default("127.0.0.1"),
+    port: z.number().int().positive().max(65535),
+    token_env: z.string().min(1),
+    backends: z.array(z.string().min(1)).min(1),
+  }).strict().optional(),
   server: z.object({
     name: z.string().min(1),
     host: z.string().min(1).default("127.0.0.1"),
@@ -292,6 +299,16 @@ const ConfigSchema = z.object({
   }).default({ resource: { enabled: false }, as: { enabled: false } }),
   tools: ToolsSchema.optional(),
 }).superRefine((value, context) => {
+  if (value.local) {
+    if (value.local.port === value.server.port) {
+      context.addIssue({ code: "custom", message: "local port must be distinct" });
+    }
+    for (const id of value.local.backends) {
+      if (!Object.hasOwn(value.backends ?? {}, id) || value.backends?.[id].principal.enabled) {
+        context.addIssue({ code: "custom", message: "local requires named backends without principal propagation" });
+      }
+    }
+  }
   const backendEntries = Object.entries(value.backends ?? {});
   // Named backends read only their own blocks, so a top-level one would be
   // parsed and then silently ignored. For principal that leaves an operator
@@ -418,6 +435,7 @@ export interface BackendConfig {
   id: string;
   name: string;
   mcp_path: string;
+  idle_timeout_seconds?: number;
   stdio: z.infer<typeof StdioSchema>;
   env: Record<string, string>;
   instructions: z.infer<typeof InstructionsSchema>;
@@ -431,6 +449,7 @@ export function getBackendConfigs(config: LevitateConfig): BackendConfig[] {
       id,
       name: backend.name ?? id,
       mcp_path: backend.mcp_path,
+      idle_timeout_seconds: backend.idle_timeout_seconds,
       stdio: backend.stdio,
       env: backend.env,
       instructions: backend.instructions,

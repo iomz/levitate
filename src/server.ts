@@ -1,3 +1,4 @@
+import { resolveInstructions } from "./mcp/instructions.js";
 import { serve } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -21,6 +22,7 @@ const LEVITATE_ICON_FILES = [
 
 export interface AppContext {
   config: LevitateConfig;
+  localListener?: boolean;
   authenticator: Authenticator;
   backend?: StdioMcpBackend;
   instructions?: string;
@@ -89,7 +91,7 @@ export function createApp(context: AppContext): Hono<AppEnv> {
       id: config.id,
       name: config.name,
       path: config.mcp_path,
-      ready: !startupError && (backend.isReady?.() ?? true),
+      ready: !startupError && (config.idle_timeout_seconds ? backend.available() : backend.isReady?.() ?? true),
       ...(startupError ? { failed: true } : {}),
     }));
     const ready = states.every((state) => state.ready);
@@ -170,19 +172,36 @@ export function createApp(context: AppContext): Hono<AppEnv> {
     }
 
     context.logger.info("remote mcp request", {
+      listener: context.localListener ? "local" : "public",
       method: c.req.method,
       requestId: c.get("requestId"),
       backend: runtime.config.id,
     });
-    return handleMcpRequest(c.req.raw, {
-      serverName: runtime.config.name,
-      serverIconUrl: getServerIconUrl(context.config, c.req.url),
-      instructions: runtime.instructions,
-      backend: runtime.backend,
-      policy: runtime.config.tools,
-      principal: resolvePrincipal(runtime.config, auth, context.logger, c.get("requestId")),
-      logger: context.logger,
-    });
+    const lazy = runtime.config.idle_timeout_seconds;
+    let backend = runtime.backend;
+    if (lazy && c.req.method === "POST") {
+      try {
+        backend = await runtime.backend.acquire();
+      } catch (error) {
+        context.logger.error("backend unavailable", { backend: runtime.config.id, error: String(error) });
+        return c.json({ error: "backend unavailable" }, 503);
+      }
+    }
+    try {
+      return await handleMcpRequest(c.req.raw, {
+        serverName: runtime.config.name,
+        serverIconUrl: getServerIconUrl(context.config, c.req.url),
+        instructions: lazy
+          ? resolveInstructions(runtime.config, runtime.instructions, backend, context.logger)
+          : runtime.instructions,
+        backend,
+        policy: runtime.config.tools,
+        principal: resolvePrincipal(runtime.config, auth, context.logger, c.get("requestId")),
+        logger: context.logger,
+      });
+    } finally {
+      if (backend !== runtime.backend) runtime.backend.release();
+    }
   });
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

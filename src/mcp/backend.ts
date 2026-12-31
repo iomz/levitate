@@ -136,9 +136,67 @@ export class StdioMcpBackend {
     return this.client.callTool(forwarded) as Promise<CallToolResult>;
   }
 
+  private worker?: StdioMcpBackend;
+  private transition?: Promise<void>;
+  private timer?: NodeJS.Timeout;
+  private active = 0;
+  private failed = false;
+
+  // Serialize process transitions, not calls. Never replay an interrupted write.
+  async acquire(): Promise<StdioMcpBackend> {
+    clearTimeout(this.timer);
+    this.active++;
+    try {
+      while (this.transition) await this.transition;
+      if (this.closing) throw new Error("gateway stopping");
+      if (!this.worker?.isReady()) {
+        this.transition = this.restart().finally(() => { this.transition = undefined; });
+        await this.transition;
+      }
+      return this.worker!;
+    } catch (error) {
+      this.release();
+      throw error;
+    }
+  }
+
+  private async restart(): Promise<void> {
+    const previous = this.worker;
+    this.worker = undefined;
+    await previous?.close();
+    const worker = new StdioMcpBackend(this.config, this.logger);
+    try {
+      await worker.start();
+      this.worker = worker;
+      this.failed = false;
+    } catch (error) {
+      this.failed = true;
+      await worker.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  release(): void {
+    if (--this.active || this.closing || !this.worker) return;
+    this.timer = setTimeout(() => {
+      const worker = this.worker;
+      this.worker = undefined;
+      this.transition = worker!.close()
+        .catch(() => { this.logger.error("idle close failed", { backend: this.config.id }); })
+        .finally(() => { this.transition = undefined; });
+    }, this.config.idle_timeout_seconds! * 1000).unref();
+  }
+
+  available(): boolean {
+    return !this.failed && (!this.worker || this.worker.isReady());
+  }
+
   async close(): Promise<void> {
+    clearTimeout(this.timer);
     this.closing = true;
     this.ready = false;
+    await this.transition?.catch(() => {});
+    await this.worker?.close();
     await this.transport?.close();
   }
 
