@@ -13,6 +13,15 @@ import type { Logger } from "../logging.js";
 import { PRINCIPAL_META_KEY, stripReservedMeta } from "./meta.js";
 import type { Principal } from "../auth/principal.js";
 
+// Client.connect can start cleanup without awaiting it. Join that same close.
+class WorkerTransport extends StdioClientTransport {
+  private cleanup?: Promise<void>;
+
+  override close(): Promise<void> {
+    return this.cleanup ??= super.close();
+  }
+}
+
 export class StdioMcpBackend {
   private readonly client = new Client(
     { name: "levitate-backend-client", version: "0.1.0" },
@@ -33,7 +42,7 @@ export class StdioMcpBackend {
       ...this.config.env,
     };
 
-    this.transport = new StdioClientTransport({
+    this.transport = new WorkerTransport({
       command: this.config.stdio.command,
       args: this.config.stdio.args,
       cwd: this.config.stdio.cwd,
@@ -137,6 +146,7 @@ export class StdioMcpBackend {
   }
 
   private worker?: StdioMcpBackend;
+  private starting?: StdioMcpBackend;
   private transition?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private active = 0;
@@ -164,15 +174,20 @@ export class StdioMcpBackend {
     const previous = this.worker;
     this.worker = undefined;
     await previous?.close();
+    if (this.closing) throw new Error("gateway stopping");
     const worker = new StdioMcpBackend(this.config, this.logger);
+    this.starting = worker;
     try {
       await worker.start();
+      if (this.closing) throw new Error("gateway stopping");
       this.worker = worker;
       this.failed = false;
     } catch (error) {
       this.failed = true;
       await worker.close().catch(() => {});
       throw error;
+    } finally {
+      this.starting = undefined;
     }
   }
 
@@ -195,6 +210,7 @@ export class StdioMcpBackend {
     clearTimeout(this.timer);
     this.closing = true;
     this.ready = false;
+    await this.starting?.transport?.close().catch(() => {});
     await this.transition?.catch(() => {});
     await this.worker?.close();
     await this.transport?.close();

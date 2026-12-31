@@ -187,7 +187,17 @@ export function createApp(context: AppContext): Hono<AppEnv> {
         return c.json({ error: "backend unavailable" }, 503);
       }
     }
+    // A cancelled JSON batch may never produce an SDK response.
+    const signal = c.req.raw.signal;
+    let leased = backend !== runtime.backend;
+    const release = () => {
+      if (!leased) return;
+      leased = false;
+      runtime.backend.release();
+    };
+    if (leased) signal.addEventListener("abort", release, { once: true });
     try {
+      if (signal.aborted) return new Response(null, { status: 499 });
       return await handleMcpRequest(c.req.raw, {
         serverName: runtime.config.name,
         serverIconUrl: getServerIconUrl(context.config, c.req.url),
@@ -200,7 +210,8 @@ export function createApp(context: AppContext): Hono<AppEnv> {
         logger: context.logger,
       });
     } finally {
-      if (backend !== runtime.backend) runtime.backend.release();
+      signal.removeEventListener("abort", release);
+      release();
     }
   });
 
