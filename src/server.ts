@@ -1,3 +1,4 @@
+import { resolveInstructions } from "./mcp/instructions.js";
 import { serve } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -21,6 +22,7 @@ const LEVITATE_ICON_FILES = [
 
 export interface AppContext {
   config: LevitateConfig;
+  localListener?: boolean;
   authenticator: Authenticator;
   backend?: StdioMcpBackend;
   instructions?: string;
@@ -89,7 +91,7 @@ export function createApp(context: AppContext): Hono<AppEnv> {
       id: config.id,
       name: config.name,
       path: config.mcp_path,
-      ready: !startupError && (backend.isReady?.() ?? true),
+      ready: !startupError && (config.idle_timeout_seconds ? backend.available() : backend.isReady?.() ?? true),
       ...(startupError ? { failed: true } : {}),
     }));
     const ready = states.every((state) => state.ready);
@@ -137,6 +139,7 @@ export function createApp(context: AppContext): Hono<AppEnv> {
   for (const runtime of backends) app.all(runtime.config.mcp_path, async (c) => {
     if (c.req.method === "OPTIONS") return c.body(null, 204);
 
+    const signal = c.req.raw.signal;
     let auth: AuthResult;
     try {
       auth = await context.authenticator.authenticate(c.req.raw);
@@ -170,19 +173,52 @@ export function createApp(context: AppContext): Hono<AppEnv> {
     }
 
     context.logger.info("remote mcp request", {
+      listener: context.localListener ? "local" : "public",
       method: c.req.method,
       requestId: c.get("requestId"),
       backend: runtime.config.id,
     });
-    return handleMcpRequest(c.req.raw, {
-      serverName: runtime.config.name,
-      serverIconUrl: getServerIconUrl(context.config, c.req.url),
-      instructions: runtime.instructions,
-      backend: runtime.backend,
-      policy: runtime.config.tools,
-      principal: resolvePrincipal(runtime.config, auth, context.logger, c.get("requestId")),
-      logger: context.logger,
-    });
+    const lazy = runtime.config.idle_timeout_seconds;
+    let backend = runtime.backend;
+    if (lazy && c.req.method === "POST") {
+      try {
+        backend = await runtime.backend.acquire();
+      } catch (error) {
+        context.logger.error("backend unavailable", { backend: runtime.config.id, error: String(error) });
+        return c.json({ error: "backend unavailable" }, 503);
+      }
+    }
+    // A cancelled JSON batch may never produce an SDK response.
+    let leased = backend !== runtime.backend;
+    const release = () => {
+      if (!leased) return;
+      leased = false;
+      runtime.backend.release();
+    };
+    if (leased) signal.addEventListener("abort", release, { once: true });
+    try {
+      if (signal.aborted) return new Response(null, { status: 499 });
+      return await handleMcpRequest(c.req.raw, {
+        serverName: runtime.config.name,
+        serverIconUrl: getServerIconUrl(context.config, c.req.url),
+        instructions: lazy
+          ? resolveInstructions(runtime.config, runtime.instructions, backend, context.logger)
+          : runtime.instructions,
+        backend: leased ? {
+          listTools: () => runtime.backend.forward(backend, () => backend.listTools()),
+          callTool: (params, principal) => {
+            signal.throwIfAborted();
+            return runtime.backend.forward(backend, () => backend.callTool(params, principal));
+          },
+        } : backend,
+        policy: runtime.config.tools,
+        principal: resolvePrincipal(runtime.config, auth, context.logger, c.get("requestId")),
+        logger: context.logger,
+      });
+    } finally {
+      signal.removeEventListener("abort", release);
+      release();
+    }
   });
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

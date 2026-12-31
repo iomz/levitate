@@ -13,6 +13,15 @@ import type { Logger } from "../logging.js";
 import { PRINCIPAL_META_KEY, stripReservedMeta } from "./meta.js";
 import type { Principal } from "../auth/principal.js";
 
+// Client.connect can start cleanup without awaiting it. Join that same close.
+class WorkerTransport extends StdioClientTransport {
+  private cleanup?: Promise<void>;
+
+  override close(): Promise<void> {
+    return this.cleanup ??= super.close();
+  }
+}
+
 export class StdioMcpBackend {
   private readonly client = new Client(
     { name: "levitate-backend-client", version: "0.1.0" },
@@ -33,7 +42,7 @@ export class StdioMcpBackend {
       ...this.config.env,
     };
 
-    this.transport = new StdioClientTransport({
+    this.transport = new WorkerTransport({
       command: this.config.stdio.command,
       args: this.config.stdio.args,
       cwd: this.config.stdio.cwd,
@@ -136,9 +145,85 @@ export class StdioMcpBackend {
     return this.client.callTool(forwarded) as Promise<CallToolResult>;
   }
 
+  private worker?: StdioMcpBackend;
+  private starting?: StdioMcpBackend;
+  private transition?: Promise<void>;
+  private timer?: NodeJS.Timeout;
+  private active = 0;
+
+  // Serialize process transitions, not calls. Never replay an interrupted write.
+  async acquire(): Promise<StdioMcpBackend> {
+    clearTimeout(this.timer);
+    this.active++;
+    try {
+      while (this.transition) await this.transition;
+      if (this.closing) throw new Error("gateway stopping");
+      if (!this.worker?.isReady()) {
+        this.transition = this.restart().finally(() => { this.transition = undefined; });
+        await this.transition;
+      }
+      return this.worker!;
+    } catch (error) {
+      this.release();
+      throw error;
+    }
+  }
+
+  private async restart(): Promise<void> {
+    const previous = this.worker;
+    this.worker = undefined;
+    await previous?.close();
+    if (this.closing) throw new Error("gateway stopping");
+    const worker = new StdioMcpBackend(this.config, this.logger);
+    this.starting = worker;
+    try {
+      await worker.start();
+      if (this.closing) throw new Error("gateway stopping");
+      this.worker = worker;
+    } catch (error) {
+      await worker.close().catch(() => {});
+      throw error;
+    } finally {
+      this.starting = undefined;
+    }
+  }
+
+  // An HTTP disconnect ends the request lease, not an in-flight stdio call.
+  async forward<T>(worker: StdioMcpBackend, call: () => Promise<T>): Promise<T> {
+    if (this.closing || worker !== this.worker) throw new Error("worker unavailable");
+    clearTimeout(this.timer);
+    this.active++;
+    try {
+      return await call();
+    } finally {
+      this.release();
+    }
+  }
+
+  release(): void {
+    if (--this.active || this.closing || !this.worker) return;
+    this.timer = setTimeout(() => {
+      const worker = this.worker;
+      this.worker = undefined;
+      this.transition = worker!.close()
+        .catch(() => { this.logger.error("idle close failed", { backend: this.config.id }); })
+        .finally(() => { this.transition = undefined; });
+    }, this.config.idle_timeout_seconds! * 1000).unref();
+  }
+
+  available(): boolean {
+    // A stopped or crashed lazy worker can restart on admission. Probes
+    // must not gate the very traffic that can recover it.
+    return !this.closing;
+  }
+
   async close(): Promise<void> {
+    clearTimeout(this.timer);
     this.closing = true;
     this.ready = false;
+    await this.starting?.transport?.close().catch(() => {});
+    await this.transition?.catch(() => {});
+    await this.worker?.close();
     await this.transport?.close();
   }
 

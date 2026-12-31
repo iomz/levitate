@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { BearerAuthenticator } from "./auth/bearer.js";
 import { createAuthenticator } from "./auth/index.js";
 import { getBackendConfigs, getConfigPath, loadConfig } from "./config.js";
 import { createLogger } from "./logging.js";
@@ -31,6 +32,9 @@ async function main(): Promise<void> {
     : undefined;
 
   const authenticator = createAuthenticator(config, authorizationServerKeys);
+  const local = config.local;
+  const token = local && process.env[local.token_env];
+  if (local && !token?.trim()) throw new Error("missing local bearer token");
   const backendConfigs = getBackendConfigs(config);
 
   logger.info("levitate starting", {
@@ -46,15 +50,31 @@ async function main(): Promise<void> {
     logger,
   );
 
-  let server: ReturnType<typeof startHttpServer>;
+  const servers: ReturnType<typeof startHttpServer>[] = [];
   try {
-    server = startHttpServer({
+    servers.push(startHttpServer({
       config,
       authenticator,
       backends,
       logger,
       oauthAuthorizationServer,
-    });
+    }));
+    if (local && token) {
+      const selected = backends.filter(({ config }) => local.backends.includes(config.id));
+      servers.push(startHttpServer({
+        localListener: true,
+        config: {
+          ...config,
+          server: { ...config.server, host: local.host, port: local.port },
+          auth: { mode: "bearer", token_env: local.token_env },
+          oauth: { resource: { ...config.oauth.resource, enabled: false }, as: { ...config.oauth.as, enabled: false } },
+          backends: Object.fromEntries(selected.map(({ config: b }) => [b.id, config.backends![b.id]])),
+        },
+        authenticator: new BearerAuthenticator(token),
+        backends: selected,
+        logger,
+      }));
+    }
   } catch (error) {
     await Promise.allSettled(backends.map(({ backend }) => backend.close()));
     throw error;
@@ -64,12 +84,12 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info("levitate stopping", { signal });
-    const httpClosed = new Promise<void>((resolve, reject) => {
+    const httpClosed = Promise.all(servers.map(server => new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
-    });
+    })));
     const forceCloseTimer = setTimeout(() => {
       logger.warn("forcing remaining http connections closed", { signal });
-      if ("closeAllConnections" in server) server.closeAllConnections();
+      for (const server of servers) if ("closeAllConnections" in server) server.closeAllConnections();
     }, 1_000);
     forceCloseTimer.unref();
     try {
